@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_mouvement_list" model="ir.ui.view">
+        <field name="name">isg.fidelite.mouvement.list</field>
+        <field name="model">isg.fidelite.mouvement</field>
+        <field name="arch" type="xml">
+            <list>
+                <field name="date"/>
+                <field name="partner_id"/>
+                <field name="order_id"/>
+                <field name="motif"/>
+                <field name="points" sum="Total"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_partner_form_fidelite" model="ir.ui.view">
+        <field name="name">res.partner.form.fidelite</field>
+        <field name="model">res.partner</field>
+        <field name="inherit_id" ref="base.view_partner_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//notebook" position="inside">
+                <page string="Fidélité" name="fidelite" groups="sales_team.group_sale_salesman">
+                    <group>
+                        <field name="fidelite_points"/>
+                        <field name="fidelite_niveau"/>
+                    </group>
+                    <button name="action_bonus_fidelite" type="object"
+                            string="Ajouter 50 points" class="btn-primary"/>
+                    <field name="fidelite_mouvement_ids" readonly="1"/>
+                </page>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="action_mouvement" model="ir.actions.act_window">
+        <field name="name">Mouvements de fidélité</field>
+        <field name="res_model">isg.fidelite.mouvement</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+    <menuitem id="menu_fidelite_root" name="Fidélité" sequence="30"
+              groups="sales_team.group_sale_salesman"/>
+    <menuitem id="menu_fidelite_mouvement" name="Mouvements"
+              parent="menu_fidelite_root" action="action_mouvement"/>
+</odoo>
