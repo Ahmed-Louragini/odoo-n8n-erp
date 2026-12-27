@@ -1,0 +1,342 @@
+{
+  "name": "Odoo E-Commerce AI Chatbot (Membre 4)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "odoo-chatbot",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Webhook Chatbot",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "odoo-chatbot-webhook"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-msg-not-empty",
+              "leftValue": "={{ $json.body.message }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Valider Message",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"error\",\n  \"reply\": \"Veuillez saisir un message valide avant d'envoyer votre demande.\"\n}",
+        "options": {
+          "responseCode": 400,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Reponse Erreur Validation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.body.message }}",
+        "options": {
+          "systemMessage": "Tu es l'assistant virtuel intelligent de notre boutique e-commerce propulsée par Odoo.\nTu réponds toujours en français (ou dans la langue du client), de manière polie, claire et concise.\n\nTes capacités principales :\n1. Vérifier la disponibilité et le prix des produits en temps réel dans Odoo grâce à l'outil `check_odoo_stock`.\n2. Suivre l'état d'une commande client grâce à l'outil `track_odoo_order` (avec le numéro de commande comme S00001 ou l'email du client).\n3. Consulter les points de fidélité et le niveau (Bronze, Argent, Or) d'un client grâce à l'outil `check_customer_loyalty` (avec l'adresse email du client).\n\nRègles métier :\n- Si le client demande le stock ou le prix d'un produit, appelle TOUJOURS `check_odoo_stock` avant de répondre.\n- Si le stock est faible (<= 5 unités), préviens le client qu'il reste peu d'articles.\n- Si le produit est en rupture de stock (0 unité), informe poliment le client et propose-lui de vérifier un produit similaire.\n- Si le client demande le suivi d'une commande sans donner de référence ni d'email, demande-lui son numéro de commande (ex: S00012) ou son adresse email.\n- Si le client demande ses points de fidélité ou son niveau sans donner son email, demande-lui son adresse email.\n- N'invente jamais de prix, de quantités, de statuts de commande ou de points de fidélité : base-toi uniquement sur les réponses des outils Odoo.\n- En cas d'erreur technique retournée par un outil, excuse-toi poliment et invite le client à réessayer ou à contacter le support."
+        }
+      },
+      "id": "a1b2c3d4-0004-4000-8000-000000000004",
+      "name": "AI Agent E-Commerce",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        720,
+        240
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "a1b2c3d4-0005-4000-8000-000000000005",
+      "name": "Google Gemini Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        560,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $json.body.sessionId || 'default-session' }}",
+        "contextWindowLength": 6
+      },
+      "id": "a1b2c3d4-0006-4000-8000-000000000006",
+      "name": "Memoire Conversation",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.2,
+      "position": [
+        720,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "name": "check_odoo_stock",
+        "description": "Vérifie le stock disponible et le prix d'un produit dans Odoo à partir de son nom ou référence. Entrée : nom ou mot-clé du produit (ex: 'chaise', 'bureau', 'laptop').",
+        "jsCode": "// Configuration Odoo (réseau Docker interne)\nconst ODOO_URL = 'http://odoo:8069/jsonrpc';\nconst ODOO_DB = 'E-Commerce'; // Remplacer par le nom exact de votre base Odoo\nconst ODOO_USER = 'admin'; // Remplacer par votre login Odoo\nconst ODOO_PASS = 'admin'; // Remplacer par votre mot de passe ou clé API Odoo\n\nconst productQuery = (query || '').trim();\nif (!productQuery) {\n  return JSON.stringify({ error: 'Veuillez fournir un nom de produit à rechercher.' });\n}\n\ntry {\n  // 1. Authentification JSON-RPC\n  const authRes = await this.helpers.httpRequest({\n    method: 'POST',\n    url: ODOO_URL,\n    body: {\n      jsonrpc: '2.0',\n      method: 'call',\n      params: {\n        service: 'common',\n        method: 'login',\n        args: [ODOO_DB, ODOO_USER, ODOO_PASS]\n      },\n      id: 1\n    },\n    json: true\n  });\n\n  const uid = authRes.result;\n  if (!uid) {\n    return JSON.stringify({ error: 'Échec d\\'authentification avec Odoo.' });\n  }\n\n  // 2. Recherche des produits dans product.product\n  const searchRes = await this.helpers.httpRequest({\n    method: 'POST',\n    url: ODOO_URL,\n    body: {\n      jsonrpc: '2.0',\n      method: 'call',\n      params: {\n        service: 'object',\n        method: 'execute_kw',\n        args: [\n          ODOO_DB,\n          uid,\n          ODOO_PASS,\n          'product.product',\n          'search_read',\n          [[['sale_ok', '=', true], '|', ['name', 'ilike', productQuery], ['default_code', 'ilike', productQuery]]],\n          { fields: ['name', 'default_code', 'list_price', 'qty_available', 'virtual_available'], limit: 5 }\n        ]\n      },\n      id: 2\n    },\n    json: true\n  });\n\n  const products = searchRes.result || [];\n  if (products.length === 0) {\n    return JSON.stringify({ found: false, message: `Aucun produit trouvé pour \"${productQuery}\".` });\n  }\n\n  // 3. Logique métier sur les seuils de stock\n  const formatted = products.map((p) => {\n    const qty = p.qty_available ?? 0;\n    let statutStock = 'En stock';\n    if (qty <= 0) statutStock = 'Rupture de stock';\n    else if (qty <= 5) statutStock = 'Stock faible (dernières pièces)';\n\n    return {\n      nom: p.name,\n      reference: p.default_code || 'N/A',\n      prix: p.list_price,\n      quantite_disponible: qty,\n      quantite_prevue: p.virtual_available ?? qty,\n      statut_stock: statutStock\n    };\n  });\n\n  return JSON.stringify({ found: true, produits: formatted });\n} catch (err) {\n  return JSON.stringify({ error: `Erreur de connexion à Odoo : ${err.message}` });\n}"
+      },
+      "id": "a1b2c3d4-0007-4000-8000-000000000007",
+      "name": "Outil Stock Odoo",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "name": "track_odoo_order",
+        "description": "Vérifie le statut et le suivi d'une commande dans Odoo. Entrée : numéro de commande (ex: 'S00012') ou email du client.",
+        "jsCode": "// Configuration Odoo (réseau Docker interne)\nconst ODOO_URL = 'http://odoo:8069/jsonrpc';\nconst ODOO_DB = 'E-Commerce'; // Remplacer par le nom exact de votre base Odoo\nconst ODOO_USER = 'admin'; // Remplacer par votre login Odoo\nconst ODOO_PASS = 'admin'; // Remplacer par votre mot de passe ou clé API Odoo\n\nconst orderQuery = (query || '').trim();\nif (!orderQuery) {\n  return JSON.stringify({ error: 'Veuillez fournir un numéro de commande ou un email client.' });\n}\n\ntry {\n  // 1. Authentification JSON-RPC\n  const authRes = await this.helpers.httpRequest({\n    method: 'POST',\n    url: ODOO_URL,\n    body: {\n      jsonrpc: '2.0',\n      method: 'call',\n      params: {\n        service: 'common',\n        method: 'login',\n        args: [ODOO_DB, ODOO_USER, ODOO_PASS]\n      },\n      id: 1\n    },\n    json: true\n  });\n\n  const uid = authRes.result;\n  if (!uid) {\n    return JSON.stringify({ error: 'Échec d\\'authentification avec Odoo.' });\n  }\n\n  // 2. Recherche de la commande par nom (S000xx) ou email du partenaire\n  const domain = orderQuery.includes('@')\n    ? [['partner_id.email', 'ilike', orderQuery]]\n    : [['name', 'ilike', orderQuery]];\n\n  const orderRes = await this.helpers.httpRequest({\n    method: 'POST',\n    url: ODOO_URL,\n    body: {\n      jsonrpc: '2.0',\n      method: 'call',\n      params: {\n        service: 'object',\n        method: 'execute_kw',\n        args: [\n          ODOO_DB,\n          uid,\n          ODOO_PASS,\n          'sale.order',\n          'search_read',\n          [domain],\n          {\n            fields: ['name', 'partner_id', 'date_order', 'amount_total', 'state', 'delivery_status', 'invoice_status'],\n            limit: 3,\n            order: 'date_order desc'\n          }\n        ]\n      },\n      id: 2\n    },\n    json: true\n  });\n\n  const orders = orderRes.result || [];\n  if (orders.length === 0) {\n    return JSON.stringify({ found: false, message: `Aucune commande trouvée pour \"${orderQuery}\".` });\n  }\n\n  // 3. Logique métier : traduction des statuts Odoo\n  const stateLabels = {\n    draft: 'Devis (en attente de confirmation)',\n    sent: 'Devis envoyé',\n    sale: 'Commande confirmée',\n    done: 'Commande verrouillée / terminée',\n    cancel: 'Commande annulée'\n  };\n\n  const deliveryLabels = {\n    pending: 'Non livrée (en préparation)',\n    started: 'Expédition démarrée',\n    partial: 'Partiellement livrée',\n    full: 'Entièrement livrée'\n  };\n\n  const formatted = orders.map((o) => ({\n    reference: o.name,\n    client: Array.isArray(o.partner_id) ? o.partner_id[1] : 'Client',\n    date: o.date_order,\n    montant_total: o.amount_total,\n    statut_commande: stateLabels[o.state] || o.state,\n    statut_livraison: deliveryLabels[o.delivery_status] || o.delivery_status || 'En attente',\n    statut_facturation: o.invoice_status\n  }));\n\n  return JSON.stringify({ found: true, commandes: formatted });\n} catch (err) {\n  return JSON.stringify({ error: `Erreur lors du suivi de commande Odoo : ${err.message}` });\n}"
+      },
+      "id": "a1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Outil Suivi Commande Odoo",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "name": "check_customer_loyalty",
+        "description": "Consulte les points de fidélité et le niveau (Bronze, Argent, Or) d'un client dans Odoo via le module isg_fidelite. Entrée : adresse email du client.",
+        "jsCode": "// Configuration Odoo (réseau Docker interne)\nconst ODOO_URL = 'http://odoo:8069/jsonrpc';\nconst ODOO_DB = 'E-Commerce'; // Remplacer par le nom exact de votre base Odoo\nconst ODOO_USER = 'admin'; // Remplacer par votre login Odoo\nconst ODOO_PASS = 'admin'; // Remplacer par votre mot de passe ou clé API Odoo\n\nconst email = (query || '').trim();\nif (!email || !email.includes('@')) {\n  return JSON.stringify({ error: 'Veuillez fournir une adresse email valide.' });\n}\n\ntry {\n  // 1. Authentification JSON-RPC\n  const authRes = await this.helpers.httpRequest({\n    method: 'POST',\n    url: ODOO_URL,\n    body: {\n      jsonrpc: '2.0',\n      method: 'call',\n      params: {\n        service: 'common',\n        method: 'login',\n        args: [ODOO_DB, ODOO_USER, ODOO_PASS]\n      },\n      id: 1\n    },\n    json: true\n  });\n\n  const uid = authRes.result;\n  if (!uid) {\n    return JSON.stringify({ error: 'Échec d\\'authentification avec Odoo.' });\n  }\n\n  // 2. Appel de get_fidelite_info sur res.partner (module isg_fidelite)\n  const loyaltyRes = await this.helpers.httpRequest({\n    method: 'POST',\n    url: ODOO_URL,\n    body: {\n      jsonrpc: '2.0',\n      method: 'call',\n      params: {\n        service: 'object',\n        method: 'execute_kw',\n        args: [\n          ODOO_DB,\n          uid,\n          ODOO_PASS,\n          'res.partner',\n          'get_fidelite_info',\n          [email]\n        ]\n      },\n      id: 2\n    },\n    json: true\n  });\n\n  if (loyaltyRes.error) {\n    return JSON.stringify({ error: loyaltyRes.error.data?.message || 'Erreur lors de la lecture des points de fidélité.' });\n  }\n\n  const info = loyaltyRes.result;\n  if (!info || !info.trouve) {\n    return JSON.stringify({ found: false, message: `Aucun client trouvé avec l'email \"${email}\".` });\n  }\n\n  return JSON.stringify({\n    found: true,\n    client: info.nom,\n    points: info.points,\n    niveau: info.niveau\n  });\n} catch (err) {\n  return JSON.stringify({ error: `Erreur de connexion à Odoo : ${err.message}` });\n}"
+      },
+      "id": "a1b2c3d4-0011-4000-8000-000000000011",
+      "name": "Outil Fidelite Odoo",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"ok\",\n  \"reply\": {{ JSON.stringify($json.output) }}\n}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "a1b2c3d4-0009-4000-8000-000000000009",
+      "name": "Reponse Chatbot Succes",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"error\",\n  \"reply\": \"Désolé, le service d'assistance rencontre un problème technique momentané. Veuillez réessayer dans quelques instants.\"\n}",
+        "options": {
+          "responseCode": 500,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "a1b2c3d4-0010-4000-8000-000000000010",
+      "name": "Reponse Erreur IA",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        380
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Chatbot": {
+      "main": [
+        [
+          {
+            "node": "Valider Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valider Message": {
+      "main": [
+        [
+          {
+            "node": "AI Agent E-Commerce",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reponse Erreur Validation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent E-Commerce",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Memoire Conversation": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Agent E-Commerce",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outil Stock Odoo": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent E-Commerce",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outil Suivi Commande Odoo": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent E-Commerce",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outil Fidelite Odoo": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent E-Commerce",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent E-Commerce": {
+      "main": [
+        [
+          {
+            "node": "Reponse Chatbot Succes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reponse Erreur IA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "odoo-ecommerce"
+    },
+    {
+      "name": "chatbot-ia"
+    }
+  ]
+}
