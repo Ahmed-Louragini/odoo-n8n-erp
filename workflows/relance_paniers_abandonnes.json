@@ -1,0 +1,472 @@
+{
+  "name": "Odoo Relance Paniers Abandonnes IA (Membre 5)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "odoo-abandoned-cart",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "b1c2d3e4-0001-4000-8000-000000000001",
+      "name": "Webhook Panier Abandonne",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        180,
+        320
+      ],
+      "webhookId": "odoo-abandoned-cart-webhook"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-order-id-present",
+              "leftValue": "={{ String($json.body.order_id || $json.body.id || '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b1c2d3e4-0002-4000-8000-000000000002",
+      "name": "Valider Evenement Odoo",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        420,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"error\",\n  \"message\": \"Événement invalide : le champ order_id (ou id) est obligatoire.\"\n}",
+        "options": {
+          "responseCode": 400,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "b1c2d3e4-0003-4000-8000-000000000003",
+      "name": "Reponse Erreur Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Configuration Odoo (réseau Docker interne)\nconst ODOO_URL = 'http://odoo:8069/jsonrpc';\nconst ODOO_DB = 'E-Commerce'; // Remplacer par le nom exact de votre base Odoo\nconst ODOO_USER = 'admin';    // Remplacer par votre login Odoo\nconst ODOO_PASS = 'admin';    // Remplacer par votre mot de passe ou clé API Odoo\n\nconst body = $input.first().json.body || {};\nconst orderId = Number(body.order_id || body.id);\n\nif (!orderId || Number.isNaN(orderId)) {\n  return [{ json: { eligible: false, skip_reason: 'Identifiant de commande invalide.' } }];\n}\n\nasync function odooRpc(service, method, args, id) {\n  const res = await this.helpers.httpRequest({\n    method: 'POST',\n    url: ODOO_URL,\n    body: { jsonrpc: '2.0', method: 'call', params: { service, method, args }, id },\n    json: true\n  });\n  if (res.error) {\n    throw new Error(res.error.data?.message || res.error.message || 'Erreur JSON-RPC Odoo');\n  }\n  return res.result;\n}\n\n// 1. Authentification Odoo\nconst uid = await odooRpc.call(this, 'common', 'login', [ODOO_DB, ODOO_USER, ODOO_PASS], 1);\nif (!uid) {\n  throw new Error('Échec d\\'authentification Odoo.');\n}\n\n// 2. Lecture de la commande / panier (sale.order)\nconst orders = await odooRpc.call(\n  this,\n  'object',\n  'execute_kw',\n  [\n    ODOO_DB,\n    uid,\n    ODOO_PASS,\n    'sale.order',\n    'read',\n    [[orderId]],\n    { fields: ['name', 'state', 'amount_total', 'amount_untaxed', 'date_order', 'partner_id', 'order_line'] }\n  ],\n  2\n);\n\nif (!orders || orders.length === 0) {\n  return [{ json: { eligible: false, order_id: orderId, skip_reason: `Commande #${orderId} introuvable dans Odoo.` } }];\n}\n\nconst order = orders[0];\nconst partnerId = Array.isArray(order.partner_id) ? order.partner_id[0] : null;\n\n// 3. Lecture du client et de ses données de fidélité (module isg_fidelite)\nlet partner = { name: 'Client', email: '', phone: '', fidelite_points: 0, fidelite_niveau: 'bronze' };\nif (partnerId) {\n  const partners = await odooRpc.call(\n    this,\n    'object',\n    'execute_kw',\n    [\n      ODOO_DB,\n      uid,\n      ODOO_PASS,\n      'res.partner',\n      'read',\n      [[partnerId]],\n      { fields: ['name', 'email', 'phone', 'fidelite_points', 'fidelite_niveau'] }\n    ],\n    3\n  );\n  if (partners && partners.length > 0) {\n    partner = partners[0];\n  }\n}\n\n// 4. Lecture des lignes du panier (sale.order.line)\nlet items = [];\nif (Array.isArray(order.order_line) && order.order_line.length > 0) {\n  const lines = await odooRpc.call(\n    this,\n    'object',\n    'execute_kw',\n    [\n      ODOO_DB,\n      uid,\n      ODOO_PASS,\n      'sale.order.line',\n      'read',\n      [order.order_line],\n      { fields: ['name', 'product_uom_qty', 'price_subtotal'] }\n    ],\n    4\n  );\n  items = (lines || []).map((l) => ({\n    produit: l.name,\n    quantite: l.product_uom_qty,\n    sous_total: l.price_subtotal\n  }));\n}\n\n// 5. Vérification des conditions d'éligibilité à la relance\nconst validStates = ['draft', 'sent'];\nlet eligible = true;\nlet skipReason = '';\n\nif (!validStates.includes(order.state)) {\n  eligible = false;\n  skipReason = `La commande ${order.name} n'est plus un panier abandonné (statut actuel : ${order.state}).`;\n} else if (!partner.email || !String(partner.email).includes('@')) {\n  eligible = false;\n  skipReason = `Le client ${partner.name} n'a pas d'adresse email valide.`;\n} else if ((order.amount_total || 0) <= 0 || items.length === 0) {\n  eligible = false;\n  skipReason = `Le panier ${order.name} est vide (montant : ${order.amount_total || 0}).`;\n}\n\nreturn [\n  {\n    json: {\n      eligible,\n      skip_reason: skipReason,\n      order_id: order.id,\n      order_name: order.name,\n      order_state: order.state,\n      amount_total: order.amount_total || 0,\n      date_order: order.date_order,\n      partner_id: partnerId,\n      customer_name: partner.name || 'Client',\n      customer_email: partner.email || '',\n      fidelite_points: partner.fidelite_points || 0,\n      fidelite_niveau: partner.fidelite_niveau || 'bronze',\n      items\n    }\n  }\n];"
+      },
+      "id": "b1c2d3e4-0004-4000-8000-000000000004",
+      "name": "Lire Panier & Client Odoo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-eligible-true",
+              "leftValue": "={{ $json.eligible }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b1c2d3e4-0005-4000-8000-000000000005",
+      "name": "Verifier Eligibilite Panier",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        900,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"skipped\",\n  \"order_id\": {{ $json.order_id || null }},\n  \"order_name\": {{ JSON.stringify($json.order_name || '') }},\n  \"reason\": {{ JSON.stringify($json.skip_reason) }}\n}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "b1c2d3e4-0006-4000-8000-000000000006",
+      "name": "Reponse Panier Ignore",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-high-cart",
+              "leftValue": "={{ $json.amount_total }}",
+              "rightValue": 200,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            },
+            {
+              "id": "cond-loyalty-vip",
+              "leftValue": "={{ $json.fidelite_points }}",
+              "rightValue": 100,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "id": "b1c2d3e4-0007-4000-8000-000000000007",
+      "name": "Verifier Segment VIP",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1140,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Appel bidirectionnel vers Odoo : attribue +50 points bonus via isg_fidelite\nconst ODOO_URL = 'http://odoo:8069/jsonrpc';\nconst ODOO_DB = 'E-Commerce';\nconst ODOO_USER = 'admin';\nconst ODOO_PASS = 'admin';\n\nconst data = $input.first().json;\n\nconst authRes = await this.helpers.httpRequest({\n  method: 'POST',\n  url: ODOO_URL,\n  body: {\n    jsonrpc: '2.0',\n    method: 'call',\n    params: { service: 'common', method: 'login', args: [ODOO_DB, ODOO_USER, ODOO_PASS] },\n    id: 1\n  },\n  json: true\n});\n\nconst uid = authRes.result;\nif (!uid) {\n  throw new Error('Échec d\\'authentification Odoo lors de l\\'attribution du bonus.');\n}\n\nawait this.helpers.httpRequest({\n  method: 'POST',\n  url: ODOO_URL,\n  body: {\n    jsonrpc: '2.0',\n    method: 'call',\n    params: {\n      service: 'object',\n      method: 'execute_kw',\n      args: [ODOO_DB, uid, ODOO_PASS, 'res.partner', 'action_bonus_fidelite', [[data.partner_id]]]\n    },\n    id: 2\n  },\n  json: true\n});\n\nreturn [\n  {\n    json: {\n      ...data,\n      is_vip: true,\n      bonus_awarded: true,\n      bonus_points: 50,\n      fidelite_points_updated: (data.fidelite_points || 0) + 50,\n      offre_speciale: '50 points de fidélité bonus ont été crédités sur votre compte pour finaliser votre commande !'\n    }\n  }\n];"
+      },
+      "id": "b1c2d3e4-0008-4000-8000-000000000008",
+      "name": "Attribuer Bonus Fidelite Odoo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1380,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\n\nreturn [\n  {\n    json: {\n      ...data,\n      is_vip: false,\n      bonus_awarded: false,\n      bonus_points: 0,\n      fidelite_points_updated: data.fidelite_points || 0,\n      offre_speciale: 'Votre panier est toujours réservé et notre équipe reste disponible pour toute question.'\n    }\n  }\n];"
+      },
+      "id": "b1c2d3e4-0009-4000-8000-000000000009",
+      "name": "Preparer Offre Standard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1380,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Rédige un email de relance personnalisé pour un panier abandonné avec les informations suivantes :\n- Nom du client : {{ $json.customer_name }}\n- Niveau de fidélité : {{ $json.fidelite_niveau }} ({{ $json.fidelite_points_updated }} points)\n- Référence du panier : {{ $json.order_name }}\n- Montant total : {{ $json.amount_total }} DT\n- Articles dans le panier : {{ JSON.stringify($json.items) }}\n- Offre / avantage appliqué : {{ $json.offre_speciale }}\n\nFormate la réponse clairement avec :\nObjet : ...\n\nCorps du message :\n...",
+        "options": {
+          "systemMessage": "Tu es un spécialiste e-commerce et relation client pour une boutique propulsée par Odoo.\nTu rédiges des emails de relance de panier abandonné chaleureux, naturels, personnalisés et convaincants en français.\nRègles :\n- Mentionne explicitement les articles laissés dans le panier.\n- Adapte le ton au statut de fidélité du client (Bronze, Argent, Or).\n- Si un bonus de 50 points de fidélité a été attribué, mets-le bien en valeur.\n- Reste concis (120 à 180 mots maximum), sans inventer de codes promo non fournis."
+        }
+      },
+      "id": "b1c2d3e4-0010-4000-8000-000000000010",
+      "name": "Generer Message Relance IA",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        1640,
+        180
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0.5
+        }
+      },
+      "id": "b1c2d3e4-0011-4000-8000-000000000011",
+      "name": "Google Gemini Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        1640,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Appel bidirectionnel vers Odoo : journalise la relance dans le chatter de sale.order\nconst ODOO_URL = 'http://odoo:8069/jsonrpc';\nconst ODOO_DB = 'E-Commerce';\nconst ODOO_USER = 'admin';\nconst ODOO_PASS = 'admin';\n\nconst generatedMessage = $input.first().json.output || '';\nconst baseData = $('Verifier Segment VIP').first().json;\nlet segmentData = baseData;\ntry {\n  if ($('Attribuer Bonus Fidelite Odoo').isExecuted) {\n    segmentData = $('Attribuer Bonus Fidelite Odoo').first().json;\n  } else if ($('Preparer Offre Standard').isExecuted) {\n    segmentData = $('Preparer Offre Standard').first().json;\n  }\n} catch (e) {\n  // Fallback sur baseData\n}\n\nconst authRes = await this.helpers.httpRequest({\n  method: 'POST',\n  url: ODOO_URL,\n  body: {\n    jsonrpc: '2.0',\n    method: 'call',\n    params: { service: 'common', method: 'login', args: [ODOO_DB, ODOO_USER, ODOO_PASS] },\n    id: 1\n  },\n  json: true\n});\n\nconst uid = authRes.result;\nif (!uid) {\n  throw new Error('Échec d\\'authentification Odoo lors de la journalisation.');\n}\n\nconst noteBody = `<p><strong>[n8n - Relance Panier Abandonné IA]</strong></p>` +\n  `<p>Client : ${segmentData.customer_name} (${segmentData.customer_email})</p>` +\n  `<p>Segment VIP : ${segmentData.is_vip ? 'Oui (+50 pts bonus crédités)' : 'Non (relance standard)'}</p>` +\n  `<pre>${generatedMessage}</pre>`;\n\nawait this.helpers.httpRequest({\n  method: 'POST',\n  url: ODOO_URL,\n  body: {\n    jsonrpc: '2.0',\n    method: 'call',\n    params: {\n      service: 'object',\n      method: 'execute_kw',\n      args: [\n        ODOO_DB,\n        uid,\n        ODOO_PASS,\n        'sale.order',\n        'message_post',\n        [[segmentData.order_id]],\n        { body: noteBody, message_type: 'comment', subtype_xmlid: 'mail.mt_note' }\n      ]\n    },\n    id: 2\n  },\n  json: true\n});\n\nreturn [\n  {\n    json: {\n      status: 'ok',\n      order_id: segmentData.order_id,\n      order_name: segmentData.order_name,\n      customer_name: segmentData.customer_name,\n      customer_email: segmentData.customer_email,\n      is_vip: Boolean(segmentData.is_vip),\n      bonus_awarded: Boolean(segmentData.bonus_awarded),\n      fidelite_niveau: segmentData.fidelite_niveau,\n      fidelite_points: segmentData.fidelite_points_updated ?? segmentData.fidelite_points,\n      generated_message: generatedMessage,\n      logged_in_odoo: true\n    }\n  }\n];"
+      },
+      "id": "b1c2d3e4-0012-4000-8000-000000000012",
+      "name": "Journaliser Relance dans Odoo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "b1c2d3e4-0013-4000-8000-000000000013",
+      "name": "Reponse Succes Relance",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2160,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"error\",\n  \"message\": \"Erreur lors de la génération du message IA ou de la mise à jour Odoo.\"\n}",
+        "options": {
+          "responseCode": 500,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "b1c2d3e4-0014-4000-8000-000000000014",
+      "name": "Reponse Erreur IA",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        340
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Panier Abandonne": {
+      "main": [
+        [
+          {
+            "node": "Valider Evenement Odoo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valider Evenement Odoo": {
+      "main": [
+        [
+          {
+            "node": "Lire Panier & Client Odoo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reponse Erreur Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire Panier & Client Odoo": {
+      "main": [
+        [
+          {
+            "node": "Verifier Eligibilite Panier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verifier Eligibilite Panier": {
+      "main": [
+        [
+          {
+            "node": "Verifier Segment VIP",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reponse Panier Ignore",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verifier Segment VIP": {
+      "main": [
+        [
+          {
+            "node": "Attribuer Bonus Fidelite Odoo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Preparer Offre Standard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attribuer Bonus Fidelite Odoo": {
+      "main": [
+        [
+          {
+            "node": "Generer Message Relance IA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparer Offre Standard": {
+      "main": [
+        [
+          {
+            "node": "Generer Message Relance IA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Generer Message Relance IA",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generer Message Relance IA": {
+      "main": [
+        [
+          {
+            "node": "Journaliser Relance dans Odoo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reponse Erreur IA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Journaliser Relance dans Odoo": {
+      "main": [
+        [
+          {
+            "node": "Reponse Succes Relance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "odoo-ecommerce"
+    },
+    {
+      "name": "panier-abandonne"
+    },
+    {
+      "name": "membre-5"
+    }
+  ]
+}
